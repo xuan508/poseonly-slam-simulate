@@ -1,0 +1,9 @@
+build/
+data/
+results/
+*.o
+*.a
+*.so
+__pycache__/
+Testing/
+results_*/
