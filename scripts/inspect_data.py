@@ -77,6 +77,10 @@ def main():
                             for row in poses])
         print(f"相机中心 x 范围: [{centers[:, 0].min():.3f}, "
               f"{centers[:, 0].max():.3f}]")
+        print(f"相机中心 y 范围: [{centers[:, 1].min():.3f}, "
+              f"{centers[:, 1].max():.3f}]")
+        print(f"相机中心 z 范围: [{centers[:, 2].min():.3f}, "
+              f"{centers[:, 2].max():.3f}]")
 
         trans_err = []
         rot_err = []
@@ -122,6 +126,22 @@ def main():
     out = root / "scene.png"
     fig.savefig(out, dpi=150, bbox_inches="tight")
     print(f"已保存 {out}")
+
+    if n_frames:
+        fig2, ax2 = plt.subplots(figsize=(7, 4))
+        if n_points:
+            ax2.scatter(points[:, 1], points[:, 3], s=3, c="gray", alpha=0.4,
+                        label="points (x-z)")
+        ax2.plot(centers[:, 0], centers[:, 2], "r-o", markersize=3,
+                 label="camera path (x-z)")
+        ax2.set_xlabel("X")
+        ax2.set_ylabel("Z")
+        ax2.set_aspect("equal", adjustable="datalim")
+        ax2.set_title("top view (x-z)")
+        ax2.legend()
+        out2 = root / "trajectory_top.png"
+        fig2.savefig(out2, dpi=150, bbox_inches="tight")
+        print(f"已保存 {out2}")
 
 
 if __name__ == "__main__":

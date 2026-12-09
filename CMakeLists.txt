@@ -28,9 +28,15 @@ add_library(pwmp_ba STATIC
   src/g2o_scale.cpp
   src/ba_point.cpp
   src/ba_line.cpp
+  src/ba_joint.cpp
   src/pose_only.cpp
   src/pose_only_ls.cpp
   src/pose_only_line.cpp
+  src/pose_only_fusion.cpp
+  src/inner_solvers.cpp
+  src/observation_window.cpp
+  src/g2o_pose_only_edges.cpp
+  src/pose_only_g2o_solver.cpp
   vendor/src/vertex_vi_pose.cc
   vendor/src/edge_project_point.cc
 )
@@ -53,6 +59,12 @@ target_link_libraries(run_ba PRIVATE pwmp_ba)
 
 add_executable(run_pose_only src/run_pose_only.cpp)
 target_link_libraries(run_pose_only PRIVATE pwmp_ba)
+
+add_executable(run_pose_only_g2o src/run_pose_only_g2o.cpp)
+target_link_libraries(run_pose_only_g2o PRIVATE pwmp_ba)
+
+add_executable(run_local_window src/run_local_window.cpp)
+target_link_libraries(run_local_window PRIVATE pwmp_ba)
 
 enable_testing()
 

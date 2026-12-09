@@ -7,6 +7,7 @@
 #include "pwmp/data_generator.h"
 #include "pwmp/evaluator.h"
 #include "pwmp/pose_only.h"
+#include "pwmp/pose_only_fusion.h"
 #include "pwmp/pose_only_line.h"
 #include "pwmp/pose_only_ls.h"
 
@@ -206,6 +207,112 @@ void testLineWeightedNoisy() {
   check(std::isfinite(lm.dir_mean_rad) && std::isfinite(lm.dist_mean_m),
         "noisy line-weighted line metrics are finite");
   check(allFinite(result.poses), "noisy line-weighted poses are finite");
+}
+
+pwmp::GeneratorParams fusionParams() {
+  pwmp::GeneratorParams params;
+  params.seed = 123;
+  params.num_frames = 8;
+  params.num_points = 80;
+  params.num_lines = 20;
+  params.pixel_noise = 0.0;
+  params.rot_noise_deg = 0.0;
+  params.trans_noise = 0.0;
+  return params;
+}
+
+void testFusionClean() {
+  pwmp::DataGenerator generator(fusionParams());
+  generator.generate();
+  const pwmp::Dataset data = makeDataset(generator);
+
+  for (pwmp::FusionInnerMethod inner :
+       {pwmp::FusionInnerMethod::kUnweighted,
+        pwmp::FusionInnerMethod::kWeighted}) {
+    const std::string tag =
+        inner == pwmp::FusionInnerMethod::kUnweighted ? "unweighted"
+                                                      : "weighted";
+    pwmp::FusionLsOptions options;
+    options.max_iterations = 20;
+    options.use_huber = false;
+    options.inner_method = inner;
+
+    const pwmp::PoseOnlyResult result =
+        pwmp::runPointLinePoseOnly(data, options);
+    check(result.ok, "clean point-line " + tag + " pose-only runs");
+    check(result.ok && result.num_edges > 0,
+          "clean point-line " + tag + " has edges");
+    if (!result.ok) continue;
+
+    const pwmp::PoseMetrics pm =
+        pwmp::evaluatePoses(result.poses, data.poses_gt);
+    const pwmp::PointMetrics ptm =
+        pwmp::evaluatePoints(result.points, result.point_ids, data.points_gt);
+    const pwmp::LineMetrics lm = pwmp::evaluateLines(
+        result.line_dirs, result.line_closest, result.line_ids, data.lines_gt);
+    check(pm.ape_aligned_rmse < 1e-6,
+          "clean point-line " + tag + " APE < 1e-6");
+    check(ptm.rmse_aligned < 1e-6,
+          "clean point-line " + tag + " point RMSE < 1e-6");
+    check(lm.dir_max_rad < 1e-6 && lm.dist_max_m < 1e-6,
+          "clean point-line " + tag + " line error < 1e-6");
+    const double chi2_limit =
+        inner == pwmp::FusionInnerMethod::kWeighted ? 1e-5 : 1e-9;
+    check(result.final_chi2 < chi2_limit,
+          "clean point-line " + tag + " chi2 below tolerance");
+    check(allFinite(result.poses),
+          "clean point-line " + tag + " poses are finite");
+  }
+}
+
+void testFusionNoisy() {
+  for (pwmp::FusionInnerMethod inner :
+       {pwmp::FusionInnerMethod::kUnweighted,
+        pwmp::FusionInnerMethod::kWeighted}) {
+    const std::string tag =
+        inner == pwmp::FusionInnerMethod::kUnweighted ? "unweighted"
+                                                      : "weighted";
+    pwmp::GeneratorParams params = fusionParams();
+    params.seed = 9;
+    params.num_frames = 20;
+    params.num_points = 100;
+    params.num_lines = 50;
+    params.pixel_noise = 1.0;
+    params.rot_noise_deg = 1.0;
+    params.trans_noise = 0.05;
+    pwmp::DataGenerator generator(params);
+    generator.generate();
+    const pwmp::Dataset data = makeDataset(generator);
+
+    pwmp::FusionLsOptions options;
+    options.max_iterations = 20;
+    options.use_huber = false;
+    options.inner_method = inner;
+
+    const pwmp::PoseMetrics init_free = pwmp::evaluatePoses(
+        freePoses(data.poses_init), freePoses(data.poses_gt));
+    const pwmp::PoseOnlyResult result =
+        pwmp::runPointLinePoseOnly(data, options);
+    check(result.ok, "noisy point-line " + tag + " pose-only runs");
+    if (!result.ok) continue;
+
+    const pwmp::PoseMetrics pm_free =
+        pwmp::evaluatePoses(freePoses(result.poses), freePoses(data.poses_gt));
+    const pwmp::PointMetrics ptm =
+        pwmp::evaluatePoints(result.points, result.point_ids, data.points_gt);
+    const pwmp::LineMetrics lm = pwmp::evaluateLines(
+        result.line_dirs, result.line_closest, result.line_ids, data.lines_gt);
+    check(result.final_chi2 < result.initial_chi2,
+          "noisy point-line " + tag + " reduces chi2");
+    if (inner == pwmp::FusionInnerMethod::kUnweighted) {
+      check(pm_free.ape_aligned_rmse < init_free.ape_aligned_rmse,
+            "noisy point-line unweighted improves free-frame APE");
+    }
+    check(std::isfinite(ptm.rmse_aligned) && std::isfinite(lm.dir_mean_rad),
+          "noisy point-line " + tag + " metrics are finite");
+    check(allFinite(result.poses),
+          "noisy point-line " + tag + " poses are finite");
+  }
 }
 
 void testClean() {
@@ -487,6 +594,8 @@ int main() {
   testLineUnweightedNoisy();
   testLineWeightedClean();
   testLineWeightedNoisy();
+  testFusionClean();
+  testFusionNoisy();
   std::cout << "\n" << (g_failures == 0 ? "全部测试通过" : "存在失败用例")
             << "\n";
   return g_failures == 0 ? 0 : 1;

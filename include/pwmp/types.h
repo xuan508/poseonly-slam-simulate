@@ -15,7 +15,7 @@ struct CameraIntrinsics {
   int height = 480;
 };
 
-// Camera pose convention: x_cam = R_cw * x_world + t_cw.
+// 相机位姿约定：x_cam = R_cw * x_world + t_cw。
 struct Pose {
   Eigen::Matrix3d R_cw = Eigen::Matrix3d::Identity();
   Eigen::Vector3d t_cw = Eigen::Vector3d::Zero();
@@ -33,6 +33,12 @@ struct Line3D {
   double length() const { return (p1 - p0).norm(); }
 };
 
+// 轴对齐包围盒，用于记录走廊中的遮挡物。
+struct Box3D {
+  Eigen::Vector3d min = Eigen::Vector3d::Zero();
+  Eigen::Vector3d max = Eigen::Vector3d::Zero();
+};
+
 struct PointObservation {
   int frame_id = -1;
   int point_id = -1;
@@ -42,9 +48,9 @@ struct PointObservation {
 struct LineObservation {
   int frame_id = -1;
   int line_id = -1;
-  // Normalized image line (a, b, c), a^2 + b^2 = 1, l^T [u, v, 1] = 0.
+  // 归一化图像直线 (a, b, c)，满足 a^2 + b^2 = 1，l^T [u, v, 1] = 0。
   Eigen::Vector3d l = Eigen::Vector3d::Zero();
-  // Noisy image endpoints used to form l. Needed for image-space line residuals.
+  // 用于构造 l 的带噪图像端点，计算图像空间线残差时需要用到。
   Eigen::Vector2d uv0 = Eigen::Vector2d::Zero();
   Eigen::Vector2d uv1 = Eigen::Vector2d::Zero();
 };

@@ -97,9 +97,8 @@ bool triangulateLine(const std::vector<int>& frames,
 
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_dir(S);
   if (eig_dir.info() != Eigen::Success) return false;
-  // For a consistent set of back-projected planes, the smallest eigenvalue is
-  // near zero. If it is comparable to the second one the direction is not
-  // determined.
+  // 对一组一致的反投影平面，最小特征值接近零。若它与第二小特征值量级
+  // 相当，说明方向不可确定。
   if (eig_dir.eigenvalues()[0] > 0.5 * eig_dir.eigenvalues()[1]) return false;
   Eigen::Vector3d d = eig_dir.eigenvectors().col(0).normalized();
   if (!d.allFinite()) return false;
@@ -112,15 +111,14 @@ bool triangulateLine(const std::vector<int>& frames,
     b += a * (normals[k].dot(centers[k]));
   }
 
-  // A has a null direction along d. Check that the two perpendicular
-  // directions are constrained well enough.
+  // A 在 d 方向上存在零空间。检查两个垂直方向是否被足够约束。
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_m(A);
   if (eig_m.info() != Eigen::Success) return false;
   const double largest = std::max(1.0, eig_m.eigenvalues()[2]);
   if (eig_m.eigenvalues()[1] <= 1e-9 * largest) return false;
 
-  // Adding d d^T fixes the otherwise free component along d; because b is
-  // perpendicular to d, the resulting solution also satisfies m . d = 0.
+  // 加上 d d^T 可以固定 d 方向原本自由的成分；由于 b 与 d 垂直，得到的解
+  // 也满足 m · d = 0。
   const Eigen::Matrix3d A_gauge = A + d * d.transpose();
   Eigen::Vector3d m = A_gauge.ldlt().solve(b);
   if (!m.allFinite()) return false;

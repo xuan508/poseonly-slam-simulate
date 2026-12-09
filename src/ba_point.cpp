@@ -15,6 +15,8 @@
 #include "g2o_optimization/vertex_vi_pose.h"
 #include "pwmp/compute_counter.h"
 #include "pwmp/g2o_scale.h"
+#include "pwmp/observation_window.h"
+#include "pwmp/solver_common.h"
 #include "pwmp/triangulation.h"
 
 namespace pwmp {
@@ -30,6 +32,11 @@ BAResult runPointBA(const Dataset& data, const BAOptions& options,
   for (int k = 0; k < static_cast<int>(data.point_obs.size()); ++k) {
     const int pid = data.point_obs[k].point_id;
     if (pid >= 0 && pid < num_points) obs_by_point[pid].push_back(k);
+  }
+  if (options.window > 0) {
+    for (auto& obs : obs_by_point) {
+      obs = selectPointWindow(data, obs, options.window);
+    }
   }
 
   g2o::SparseOptimizer optimizer;
@@ -68,7 +75,9 @@ BAResult runPointBA(const Dataset& data, const BAOptions& options,
     const Eigen::Vector3d c_last =
         -data.poses_init[gauge_last].R_cw.transpose() *
         data.poses_init[gauge_last].t_cw;
-    const double L0 = (c_last - c_first).norm();
+    const double L0 = options.gauge_baseline > 0.0
+                          ? options.gauge_baseline
+                          : (c_last - c_first).norm();
     if (!std::isfinite(L0) || L0 < 1e-9) return result;
     auto* scale_edge = new pwmp::EdgeScaleBaseline();
     scale_edge->setVertex(0, pose_vertices[gauge_first]);
@@ -153,8 +162,20 @@ BAResult runPointBA(const Dataset& data, const BAOptions& options,
 
   const auto start = std::chrono::high_resolution_clock::now();
   int iterations = 0;
+  bool converged = false;
+  double last_relative = 0.0;
+  auto chi2_of_edges = [&edges]() {
+    double sum = 0.0;
+    for (auto* e : edges) {
+      e->computeError();
+      sum += e->chi2();
+    }
+    return sum;
+  };
   try {
-    iterations = optimizer.optimize(options.max_iterations);
+    iterations = runG2oWithStopRule(&optimizer, options.max_iterations,
+                                    options.stop_rel_cost, chi2_of_edges,
+                                    &converged, &last_relative);
   } catch (const std::exception& e) {
     std::cerr << "point BA failed: " << e.what() << std::endl;
     return result;
@@ -175,6 +196,21 @@ BAResult runPointBA(const Dataset& data, const BAOptions& options,
     result.points[i] = point_vertices[result.point_ids[i]]->estimate();
   }
 
+  // 在最终估计处统计 Huber 截断情况（不计入 compute_error_calls）。
+  const long long calls_before_probe = computeErrorCount();
+  {
+    int clipped = 0;
+    for (auto* e : edges) {
+      e->computeError();
+      if (options.use_huber && e->error().norm() > options.point_huber_delta) {
+        ++clipped;
+      }
+    }
+    result.huber_clipped_fraction =
+        edges.empty() ? 0.0
+                      : static_cast<double>(clipped) / edges.size();
+  }
+
   int graph_dim = 0;
   int linear_dim = 0;
   int fixed_count = 0;
@@ -191,13 +227,18 @@ BAResult runPointBA(const Dataset& data, const BAOptions& options,
   result.final_chi2 = optimizer.chi2();
   result.time_ms = time_ms;
   result.iterations = iterations;
+  result.converged = converged;
+  result.last_relative_change = last_relative;
   result.num_edges = edges.size();
   result.num_vertices = static_cast<int>(optimizer.vertices().size());
   result.graph_dimension = graph_dim;
   result.linear_system_dim = linear_dim;
   result.num_fixed = fixed_count;
   result.num_marginalized = marginalized_count;
-  result.compute_error_calls = pwmp::computeErrorCount();
+  result.compute_error_calls =
+      calls_before_probe -
+      static_cast<long long>(iterations + 1) *
+          static_cast<long long>(edges.size());
   result.ok = true;
   return result;
 }

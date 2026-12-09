@@ -7,3 +7,10 @@ results/
 __pycache__/
 Testing/
 results_*/
+
+# 本地报告材料、打包产物与编辑器/助手配置，不纳入源码历史
+report_materials_*/
+report_materials_*.zip
+*.zip
+.claude/
+/6ecebeba1766790660fe155418dd3157.png

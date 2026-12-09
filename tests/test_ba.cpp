@@ -156,6 +156,76 @@ void testCleanBA() {
   }
 }
 
+void testJointBA() {
+  {
+    pwmp::DataGenerator generator(cleanParams());
+    generator.generate();
+    const pwmp::Dataset data = makeDataset(generator);
+
+    pwmp::BAOptions options;
+    options.max_iterations = 60;
+    options.use_huber = false;
+
+    const pwmp::BAResult result = pwmp::runPointLineBA(data, options);
+    check(result.ok, "clean point-line BA runs");
+    check(result.ok && result.num_edges > 0,
+          "clean point-line BA has edges");
+    if (result.ok) {
+      const pwmp::PoseMetrics pm =
+          pwmp::evaluatePoses(result.poses, data.poses_gt);
+      const pwmp::PointMetrics ptm = pwmp::evaluatePoints(
+          result.points, result.point_ids, data.points_gt);
+      const pwmp::LineMetrics lm = pwmp::evaluateLines(
+          result.line_dirs, result.line_closest, result.line_ids,
+          data.lines_gt);
+      check(pm.ape_aligned_rmse < 1e-6,
+            "clean point-line BA APE < 1e-6 (" +
+                std::to_string(pm.ape_aligned_rmse) + ")");
+      check(ptm.rmse_aligned < 1e-6,
+            "clean point-line BA point RMSE < 1e-6 (" +
+                std::to_string(ptm.rmse_aligned) + ")");
+      check(lm.dir_max_rad < 1e-6 && lm.dist_max_m < 1e-6,
+            "clean point-line BA line error < 1e-6");
+      check(result.final_chi2 < 1e-9,
+            "clean point-line BA chi2 < 1e-9 (" +
+                std::to_string(result.final_chi2) + ")");
+      check(allFinite(result.poses), "clean point-line BA poses are finite");
+    }
+  }
+
+  {
+    pwmp::GeneratorParams params = cleanParams();
+    params.seed = 7;
+    params.num_frames = 20;
+    params.num_points = 100;
+    params.num_lines = 50;
+    params.pixel_noise = 1.0;
+    params.rot_noise_deg = 1.0;
+    params.trans_noise = 0.05;
+    pwmp::DataGenerator generator(params);
+    generator.generate();
+    const pwmp::Dataset data = makeDataset(generator);
+
+    pwmp::BAOptions options;
+    options.max_iterations = 80;
+    options.use_huber = false;
+
+    const pwmp::PoseMetrics init_free = pwmp::evaluatePoses(
+        freePoses(data.poses_init), freePoses(data.poses_gt));
+    const pwmp::BAResult result = pwmp::runPointLineBA(data, options);
+    check(result.ok, "noisy point-line BA runs");
+    if (result.ok) {
+      const pwmp::PoseMetrics pm_free = pwmp::evaluatePoses(
+          freePoses(result.poses), freePoses(data.poses_gt));
+      check(result.final_chi2 < result.initial_chi2,
+            "noisy point-line BA reduces chi2");
+      check(pm_free.ape_aligned_rmse < init_free.ape_aligned_rmse,
+            "noisy point-line BA improves free-frame APE");
+      check(allFinite(result.poses), "noisy point-line BA poses are finite");
+    }
+  }
+}
+
 void testNoisyBA() {
   pwmp::GeneratorParams params = cleanParams();
   params.seed = 7;
@@ -301,6 +371,7 @@ void testPerturbedInitialization() {
 int main() {
   testCleanBA();
   testNoisyBA();
+  testJointBA();
   testPerturbedInitialization();
   std::cout << "\n" << (g_failures == 0 ? "全部测试通过" : "存在失败用例")
             << "\n";

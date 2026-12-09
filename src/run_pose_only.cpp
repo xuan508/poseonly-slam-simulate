@@ -11,6 +11,7 @@
 #include "pwmp/dataset.h"
 #include "pwmp/evaluator.h"
 #include "pwmp/pose_only.h"
+#include "pwmp/pose_only_fusion.h"
 #include "pwmp/pose_only_line.h"
 #include "pwmp/pose_only_ls.h"
 
@@ -88,11 +89,23 @@ std::vector<pwmp::Pose> freePoses(const std::vector<pwmp::Pose>& poses) {
   return std::vector<pwmp::Pose>(poses.begin() + 1, poses.end() - 1);
 }
 
+double endToEndBaseline(const std::vector<pwmp::Pose>& poses) {
+  if (poses.size() < 2) return 0.0;
+  return (poses.back().cameraCenter() - poses.front().cameraCenter()).norm();
+}
+
+double scaleRatio(const std::vector<pwmp::Pose>& est,
+                  const std::vector<pwmp::Pose>& gt) {
+  const double gt_baseline = endToEndBaseline(gt);
+  if (gt_baseline < 1e-12) return 0.0;
+  return endToEndBaseline(est) / gt_baseline;
+}
+
 void printPoseMetrics(const char* tag, const pwmp::PoseMetrics& m) {
-  std::cout << "  " << tag << " APE aligned/unaligned: "
-            << m.ape_aligned_rmse << " / " << m.ape_unaligned_rmse
-            << " m, rot mean/max: " << m.rot_mean_deg << " / "
-            << m.rot_max_deg << " deg\n";
+  std::cout << "  " << tag << " APE aligned/sim/unaligned: "
+            << m.ape_aligned_rmse << " / " << m.ape_sim_aligned_rmse << " / "
+            << m.ape_unaligned_rmse << " m, rot mean/max: " << m.rot_mean_deg
+            << " / " << m.rot_max_deg << " deg\n";
 }
 
 }  // namespace
@@ -101,16 +114,21 @@ int main(int argc, char** argv) {
   std::string data_dir = "data/dataset";
   std::string out_dir;
   std::string method = "original3frame";
+  std::string gauge_mode = "init";
   pwmp::PoseOnlyOptions options;
   pwmp::PointLsOptions ls_options;
   pwmp::LineLsOptions line_options;
+  pwmp::FusionLsOptions fusion_options;
+  int window = 0;  // 0 = all observations (global baseline)
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--help" || arg == "-h") {
       std::cout << "用法: " << argv[0]
-                << " [--method original3frame|point_unweighted|point_weighted|line_unweighted|line_weighted]"
-                   " [--data DIR] [--out DIR] [--max-iter N] [--no-huber]\n";
+                << " [--method original3frame|point_unweighted|point_weighted|line_unweighted|line_weighted|pointline_unweighted|pointline_weighted]"
+                   " [--data DIR] [--out DIR] [--max-iter N] [--no-huber]"
+                   " [--gauge-mode init|gt] [--stop-tol X] [--huber-delta X]"
+                   " [--window W]\n";
       return 0;
     } else if (arg == "--data" && i + 1 < argc) {
       data_dir = argv[++i];
@@ -118,27 +136,57 @@ int main(int argc, char** argv) {
       out_dir = argv[++i];
     } else if (arg == "--method" && i + 1 < argc) {
       method = argv[++i];
+    } else if (arg == "--gauge-mode" && i + 1 < argc) {
+      gauge_mode = argv[++i];
+    } else if (arg == "--stop-tol" && i + 1 < argc) {
+      const double value = std::stod(argv[++i]);
+      options.stop_rel_cost = value;
+      ls_options.cost_tol = value;
+      line_options.cost_tol = value;
+      fusion_options.cost_tol = value;
+    } else if (arg == "--huber-delta" && i + 1 < argc) {
+      const double delta = std::stod(argv[++i]);
+      options.huber_delta = delta;
+      ls_options.huber_delta_px = delta;
+      line_options.huber_delta_px = delta;
+      fusion_options.huber_delta_px = delta;
     } else if (arg == "--max-iter" && i + 1 < argc) {
       const int value = std::stoi(argv[++i]);
       options.max_iterations = value;
       ls_options.max_iterations = value;
       line_options.max_iterations = value;
+      fusion_options.max_iterations = value;
+    } else if (arg == "--window" && i + 1 < argc) {
+      window = std::stoi(argv[++i]);
+      if (window < 0) window = 0;
     } else if (arg == "--no-huber") {
       options.use_huber = false;
       ls_options.use_huber = false;
       line_options.use_huber = false;
+      fusion_options.use_huber = false;
     } else {
       std::cerr << "未知参数: " << arg << "\n";
       return 1;
     }
   }
 
+  if (gauge_mode != "init" && gauge_mode != "gt") {
+    std::cerr << "未知 --gauge-mode: " << gauge_mode << " (可选 init / gt)\n";
+    return 1;
+  }
+
+  ls_options.window = window;
+  line_options.window = window;
+  fusion_options.window = window;
+
   if (method != "original3frame" && method != "point_unweighted" &&
       method != "point_weighted" && method != "line_unweighted" &&
-      method != "line_weighted") {
+      method != "line_weighted" && method != "pointline_unweighted" &&
+      method != "pointline_weighted") {
     std::cerr << "未知方法: " << method
               << " (可选 original3frame / point_unweighted / point_weighted / "
-                 "line_unweighted / line_weighted)\n";
+                 "line_unweighted / line_weighted / pointline_unweighted / "
+                 "pointline_weighted)\n";
     return 1;
   }
   if (out_dir.empty()) out_dir = "results/pose_only/" + method;
@@ -151,6 +199,14 @@ int main(int argc, char** argv) {
   if (!makeDirectories(out_dir)) {
     std::cerr << "无法创建输出目录: " << out_dir << "\n";
     return 1;
+  }
+
+  if (gauge_mode == "gt") {
+    const double l0 = endToEndBaseline(data.poses_gt);
+    options.gauge_baseline = l0;
+    ls_options.gauge_baseline = l0;
+    line_options.gauge_baseline = l0;
+    fusion_options.gauge_baseline = l0;
   }
 
   const pwmp::PoseMetrics init_pose =
@@ -174,16 +230,29 @@ int main(int argc, char** argv) {
     result = pwmp::runLineUnweightedPoseOnly(data, line_options);
     method_display = "Line unweighted pose-only";
     category = "pose_line";
-  } else {
+  } else if (method == "line_weighted") {
     result = pwmp::runLineWeightedPoseOnly(data, line_options);
     method_display = "Line weighted pose-only (PWMP)";
     category = "pose_line";
+  } else if (method == "pointline_unweighted") {
+    pwmp::FusionLsOptions opts = fusion_options;
+    opts.inner_method = pwmp::FusionInnerMethod::kUnweighted;
+    result = pwmp::runPointLinePoseOnly(data, opts);
+    method_display = "Point-line unweighted pose-only";
+    category = "fusion";
+  } else {
+    pwmp::FusionLsOptions opts = fusion_options;
+    opts.inner_method = pwmp::FusionInnerMethod::kWeighted;
+    result = pwmp::runPointLinePoseOnly(data, opts);
+    method_display = "Point-line weighted pose-only (PWMP)";
+    category = "fusion";
   }
 
   std::ofstream summary(out_dir + "/summary.txt");
   summary << std::setprecision(10);
   summary << "method " << method_display << "\n";
   summary << "category " << category << "\n";
+  summary << "window " << window << "\n";
   summary << "init_ape_aligned_rmse " << init_pose.ape_aligned_rmse << "\n";
   summary << "init_free_ape_aligned_rmse " << init_free.ape_aligned_rmse
           << "\n";
@@ -253,6 +322,17 @@ int main(int argc, char** argv) {
   summary << "free_ape_aligned_rmse " << pm_free.ape_aligned_rmse << "\n";
   summary << "rot_mean_deg " << pm.rot_mean_deg << "\n";
   summary << "free_rot_mean_deg " << pm_free.rot_mean_deg << "\n";
+  summary << "converged " << (result.converged ? 1 : 0) << "\n";
+  summary << "stop_reason " << (result.converged ? "converged" : "max_iter")
+          << "\n";
+  summary << "last_relative_change " << result.last_relative_change << "\n";
+  summary << "huber_clipped_fraction " << result.huber_clipped_fraction << "\n";
+  summary << "scale_ratio " << scaleRatio(result.poses, data.poses_gt) << "\n";
+  summary << "ape_sim_aligned_rmse " << pm.ape_sim_aligned_rmse << "\n";
+  summary << "along_track_rmse " << pm.along_track_rmse << "\n";
+  summary << "cross_track_rmse " << pm.cross_track_rmse << "\n";
+  summary << "free_ape_sim_aligned_rmse " << pm_free.ape_sim_aligned_rmse
+          << "\n";
   if (ptm.count > 0) {
     summary << "point_count " << ptm.count << "\n";
     summary << "point_rmse " << ptm.rmse << "\n";

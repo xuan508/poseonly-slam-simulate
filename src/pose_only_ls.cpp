@@ -10,6 +10,9 @@
 #include <vector>
 
 #include "pwmp/compute_counter.h"
+#include "pwmp/feature_window.h"
+#include "pwmp/inner_solvers.h"
+#include "pwmp/solver_common.h"
 #include "pwmp/triangulation.h"
 
 namespace pwmp {
@@ -56,77 +59,9 @@ Pose perturbPose(const Pose& pose, const Vector6d& delta) {
   return out;
 }
 
-Eigen::Vector3d worldRay(const Pose& pose, const Eigen::Vector2d& uv,
-                         const CameraIntrinsics& K) {
-  const Eigen::Vector3d m((uv.x() - K.cx) / K.fx,
-                          (uv.y() - K.cy) / K.fy, 1.0);
-  return (pose.R_cw.transpose() * m).normalized();
-}
-
-// PWMP pairwise closed-form triangulation + CRLB information-weighted fusion.
-// The pair information C_ij^{-1} is accumulated directly; no 3x3 inverse per
-// pair is needed.
 bool solvePointPwmp(const std::vector<Pose>& poses, const Track& track,
                     const CameraIntrinsics& K, Eigen::Vector3d* P) {
-  const size_t n = track.frames.size();
-  if (n < 2) return false;
-
-  std::vector<Eigen::Vector3d> dirs(n);
-  std::vector<Eigen::Vector3d> centers(n);
-  for (size_t k = 0; k < n; ++k) {
-    dirs[k] = worldRay(poses[track.frames[k]], track.uvs[k], K);
-    centers[k] = cameraCenter(poses[track.frames[k]]);
-  }
-
-  const Eigen::Matrix3d I3 = Eigen::Matrix3d::Identity();
-  Eigen::Matrix3d info = Eigen::Matrix3d::Zero();
-  Eigen::Vector3d rhs = Eigen::Vector3d::Zero();
-  int valid_pairs = 0;
-
-  for (size_t i = 0; i + 1 < n; ++i) {
-    for (size_t j = i + 1; j < n; ++j) {
-      const Eigen::Vector3d baseline = centers[i] - centers[j];
-      Eigen::Vector3d v = baseline.cross(dirs[i] + dirs[j]);
-      const double v_norm = v.norm();
-      if (!std::isfinite(v_norm) || v_norm < 1e-9) continue;
-      v /= v_norm;
-
-      const Eigen::Vector3d d_ir = dirs[i] - v.dot(dirs[i]) * v;
-      const Eigen::Vector3d d_jr = dirs[j] - v.dot(dirs[j]) * v;
-      const Eigen::Vector3d cross = d_ir.cross(d_jr);
-      const double cross_norm = cross.norm();
-      if (!std::isfinite(cross_norm) || cross_norm < 1e-9) continue;
-
-      const double lambda_i = d_jr.cross(baseline).norm() / cross_norm;
-      const double lambda_j = d_ir.cross(baseline).norm() / cross_norm;
-      if (!std::isfinite(lambda_i) || !std::isfinite(lambda_j) ||
-          lambda_i <= 1e-9 || lambda_j <= 1e-9) {
-        continue;
-      }
-
-      const Eigen::Vector3d p_ij = centers[i] + lambda_i * d_ir;
-      const Eigen::Matrix3d info_ij =
-          (1.0 / (lambda_i * lambda_i)) *
-              (I3 - dirs[i] * dirs[i].transpose()) +
-          (1.0 / (lambda_j * lambda_j)) *
-              (I3 - dirs[j] * dirs[j].transpose());
-      info += info_ij;
-      rhs += info_ij * p_ij;
-      ++valid_pairs;
-    }
-  }
-
-  if (valid_pairs == 0) return false;
-  info.diagonal().array() += 1e-9;
-  Eigen::LDLT<Eigen::Matrix3d> ldlt(info);
-  if (ldlt.info() != Eigen::Success) {
-    info.diagonal().array() += 1e-6;
-    ldlt.compute(info);
-  }
-  const Eigen::Vector3d p = ldlt.solve(rhs);
-  if (!p.allFinite()) return false;
-  *P = p;
-  return true;
+  return triangulatePointPwmp(poses, track.frames, track.uvs, K, P);
 }
 
 bool solvePoints(const std::vector<Pose>& poses, std::vector<Track>* tracks,
@@ -208,14 +143,40 @@ PoseOnlyResult runPointPoseOnly(const Dataset& data,
       track.frames.push_back(obs.frame_id);
       track.uvs.push_back(obs.uv);
     }
-    if (track.frames.size() >= 2) tracks.push_back(track);
+    if (track.frames.size() >= 2) {
+      if (options.window > 0 &&
+          static_cast<int>(track.frames.size()) > options.window) {
+        const int k = static_cast<int>(track.frames.size());
+        std::vector<Eigen::Vector3d> rays(k);
+        for (int i = 0; i < k; ++i) {
+          rays[i] = observationRay(data.poses_init[track.frames[i]],
+                                   track.uvs[i], data.K);
+        }
+        const std::vector<int> sel = selectDiverseWindow(
+            k, options.window,
+            [&rays](int a, int b) { return rays[a].cross(rays[b]).norm(); });
+        std::vector<int> nf;
+        std::vector<Eigen::Vector2d> nu;
+        nf.reserve(sel.size());
+        nu.reserve(sel.size());
+        for (int idx : sel) {
+          nf.push_back(track.frames[idx]);
+          nu.push_back(track.uvs[idx]);
+        }
+        track.frames.swap(nf);
+        track.uvs.swap(nu);
+      }
+      tracks.push_back(track);
+    }
   }
   if (tracks.empty()) return result;
 
   std::vector<Pose> poses = data.poses_init;
   const double L0 =
-      (cameraCenter(poses[gauge_last]) - cameraCenter(poses[gauge_first]))
-          .norm();
+      options.gauge_baseline > 0.0
+          ? options.gauge_baseline
+          : (cameraCenter(poses[gauge_last]) - cameraCenter(poses[gauge_first]))
+                .norm();
   if (!std::isfinite(L0) || L0 < 1e-9) return result;
 
   resetComputeErrorCounter();
@@ -226,6 +187,8 @@ PoseOnlyResult runPointPoseOnly(const Dataset& data,
   double final_chi2 = 0.0;
   bool have_initial = false;
   int iterations = 0;
+  bool converged = false;
+  double last_relative = 0.0;
 
   for (int it = 0; it < options.max_iterations; ++it) {
     ++iterations;
@@ -277,7 +240,7 @@ PoseOnlyResult runPointPoseOnly(const Dataset& data,
       }
     }
 
-    // Scale gauge: |c_last - c_first| = L0. Only c_last is free.
+    // 尺度规范：|c_last - c_first| = L0。只有 c_last 是自由的。
     {
       const Eigen::Vector3d c_first = cameraCenter(poses[gauge_first]);
       const Eigen::Vector3d c_last = cameraCenter(poses[gauge_last]);
@@ -334,8 +297,15 @@ PoseOnlyResult runPointPoseOnly(const Dataset& data,
       const double relative =
           std::abs(cost_current - cost_trial) / std::max(1.0, cost_current);
       poses = std::move(trial);
+      // 硬最小规范：角残差代价具有尺度不变性，因此投影尺度不会改变已接受的
+      // 代价值。
+      projectScaleGauge(&poses, gauge_first, gauge_last, L0);
       lambda = std::max(lambda / 10.0, 1e-8);
-      if (relative < options.cost_tol || max_step < options.step_tol) break;
+      last_relative = relative;
+      if (relative < options.cost_tol || max_step < options.step_tol) {
+        converged = true;
+        break;
+      }
     } else {
       for (size_t k = 0; k < tracks.size(); ++k) {
         tracks[k].p = old_p[k];
@@ -345,8 +315,27 @@ PoseOnlyResult runPointPoseOnly(const Dataset& data,
     }
   }
 
-  // Final inner point solve at the final poses.
+  // 在最终位姿上做最后一次内层点求解。
   solvePoints(poses, &tracks, data.K, options.inner_method);
+
+  // 在最终估计处统计 Huber 截断情况（不计入 compute_error_calls）。
+  const long long calls_before_probe = computeErrorCount();
+  {
+    int clipped = 0;
+    int total = 0;
+    for (const Track& track : tracks) {
+      if (!track.usable) continue;
+      for (size_t k = 0; k < track.frames.size(); ++k) {
+        ++total;
+        const double s = pointResidual(poses[track.frames[k]], track.uvs[k],
+                                       track.p, data.K)
+                             .norm();
+        if (options.use_huber && s > options.huber_delta_px) ++clipped;
+      }
+    }
+    result.huber_clipped_fraction =
+        total > 0 ? static_cast<double>(clipped) / total : 0.0;
+  }
 
   result.poses = poses;
   for (const Track& track : tracks) {
@@ -367,6 +356,8 @@ PoseOnlyResult runPointPoseOnly(const Dataset& data,
           .count() /
       1000.0;
   result.iterations = iterations;
+  result.converged = converged;
+  result.last_relative_change = last_relative;
   size_t used_edges = 0;
   for (const Track& track : tracks) {
     if (track.usable) used_edges += track.frames.size();
@@ -377,7 +368,7 @@ PoseOnlyResult runPointPoseOnly(const Dataset& data,
   result.linear_system_dim = (num_frames - 1) * 6;
   result.num_fixed = 1;
   result.num_marginalized = 0;
-  result.compute_error_calls = computeErrorCount();
+  result.compute_error_calls = calls_before_probe;
   result.ok = !result.points.empty() && std::isfinite(result.final_chi2);
   return result;
 }

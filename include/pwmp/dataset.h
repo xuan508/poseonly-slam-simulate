@@ -18,8 +18,8 @@ struct Dataset {
   std::vector<LineObservation> line_obs;
 };
 
-// Loads camera_intrinsics.txt, poses_gt.txt, poses_init.txt, points_gt.txt,
-// lines_gt.txt, point_observations.txt, line_observations.txt from dir.
+// 从 dir 目录读取 camera_intrinsics.txt、poses_gt.txt、poses_init.txt、
+// points_gt.txt、lines_gt.txt、point_observations.txt、line_observations.txt。
 bool loadDataset(const std::string& dir, Dataset* data);
 
 }  // namespace pwmp

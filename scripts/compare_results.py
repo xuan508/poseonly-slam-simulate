@@ -19,8 +19,10 @@ Recognised keys (missing values are shown as "—"):
 Outputs:
     results/comparison/comparison.csv
     results/comparison/comparison.md
-    results/comparison/comparison_pose.png
-    results/comparison/comparison_features.png
+    results/comparison/comparison_point.png
+    results/comparison/comparison_line.png
+    results/comparison/comparison_fusion.png
+    results/comparison/comparison_*_efficiency.png
 """
 
 import argparse
@@ -47,7 +49,8 @@ FEATURE_ORDER = {
     "pose_point": 0,
     "line_ba": 1,
     "pose_line": 1,
-    "unknown": 2,
+    "fusion": 2,
+    "unknown": 3,
 }
 
 METHOD_ORDER = {
@@ -59,6 +62,9 @@ METHOD_ORDER = {
     "Line BA": 4,
     "Line unweighted pose-only": 5,
     "Line weighted pose-only (PWMP)": 6,
+    "Point-line BA": 7,
+    "Point-line unweighted pose-only": 8,
+    "Point-line weighted pose-only (PWMP)": 9,
 }
 
 FEATURE_LABELS = {
@@ -67,6 +73,7 @@ FEATURE_LABELS = {
     "pose_point": "point",
     "line_ba": "line",
     "pose_line": "line",
+    "fusion": "fusion",
     "unknown": "unknown",
 }
 
@@ -76,6 +83,7 @@ CATEGORY_COLORS = {
     "line_ba": "#A23B72",
     "pose_point": "#F18F01",
     "pose_line": "#06A77D",
+    "fusion": "#6C4AB6",
     "unknown": "#777777",
 }
 
@@ -85,6 +93,7 @@ CATEGORY_LABELS = {
     "line_ba": "line BA",
     "pose_point": "pose-only point",
     "pose_line": "pose-only line",
+    "fusion": "fusion",
     "unknown": "unknown",
 }
 
@@ -152,8 +161,17 @@ def make_entry(name, category, kv, source):
         "chi2_final": chi2_final,
         "chi2_ratio": chi2_ratio,
         "ape": as_float(kv, "ape_aligned_rmse"),
+        "ape_sim": as_float(kv, "ape_sim_aligned_rmse"),
+        "along": as_float(kv, "along_track_rmse"),
+        "cross": as_float(kv, "cross_track_rmse"),
+        "scale_ratio": as_float(kv, "scale_ratio"),
+        "huber_clip": as_float(kv, "huber_clipped_fraction"),
+        "converged": as_int(kv, "converged", 0),
+        "stop_reason": kv.get("stop_reason", ""),
+        "last_rel": as_float(kv, "last_relative_change"),
         "ape_unaligned": as_float(kv, "ape_unaligned_rmse"),
         "free_ape": as_float(kv, "free_ape_aligned_rmse"),
+        "free_ape_sim": as_float(kv, "free_ape_sim_aligned_rmse"),
         "rot": as_float(kv, "rot_mean_deg"),
         "free_rot": as_float(kv, "free_rot_mean_deg"),
         "point_count": as_int(kv, "point_count", 0),
@@ -197,8 +215,17 @@ def make_initial_entry(entries):
         "chi2_final": nan,
         "chi2_ratio": nan,
         "ape": first["init_ape"],
+        "ape_sim": first["init_ape"],
+        "along": nan,
+        "cross": nan,
+        "scale_ratio": nan,
+        "huber_clip": nan,
+        "converged": nan,
+        "stop_reason": "—",
+        "last_rel": nan,
         "ape_unaligned": nan,
         "free_ape": first["init_free_ape"],
+        "free_ape_sim": first["init_free_ape"],
         "rot": first["init_rot"],
         "free_rot": first["init_rot"],
         "point_count": 0,
@@ -271,9 +298,16 @@ def write_table(entries, out_dir):
         "Type",
         "Edges",
         "Iters",
+        "Stop",
         "Time(ms)",
-        "APE(m)",
-        "Free APE(m)",
+        "APE fixed gauge(m)",
+        "APE scale free(m)",
+        "Along(m)",
+        "Cross(m)",
+        "Scale ratio",
+        "Huber clip",
+        "Free APE fixed(m)",
+        "Free APE free-scale(m)",
         "Rot(deg)",
         "chi2 final/init",
         "Point RMSE aligned(m)",
@@ -290,9 +324,16 @@ def write_table(entries, out_dir):
                 CATEGORY_LABELS.get(e["category"], e["category"]),
                 fmt(e["edges"]),
                 fmt(e["iterations"]),
+                e["stop_reason"] or "—",
                 fmt(e["time_ms"], 1),
                 fmt(e["ape"]),
+                fmt(e["ape_sim"]),
+                fmt(e["along"]),
+                fmt(e["cross"]),
+                fmt(e["scale_ratio"], 5),
+                fmt(e["huber_clip"], 3),
                 fmt(e["free_ape"]),
+                fmt(e["free_ape_sim"]),
                 fmt(e["rot"]),
                 fmt(e["chi2_ratio"], 4),
                 fmt(e["point_rmse_aligned"]),
@@ -353,6 +394,10 @@ def write_diagnostics_table(entries, out_dir):
         "Fixed",
         "Marginalized",
         "Edges",
+        "Converged",
+        "Last rel change",
+        "Huber clip",
+        "Scale ratio",
         "CE calls",
         "CE/iter",
     ]
@@ -369,6 +414,10 @@ def write_diagnostics_table(entries, out_dir):
                 fmt(e["num_fixed"]),
                 fmt(e["num_marginalized"]),
                 fmt(e["edges"]),
+                "yes" if e["converged"] else "no",
+                fmt(e["last_rel"], 3),
+                fmt(e["huber_clip"], 3),
+                fmt(e["scale_ratio"], 5),
                 fmt(e["compute_error_calls"]),
                 fmt(e["ce_per_iter"], 1),
             ]
@@ -442,12 +491,21 @@ def grouped_bar_panel(ax, entries, keys, labels, title, ylabel, colors=None):
     ax.legend(fontsize=8)
 
 
-def _write_group_dashboard(entries, path, title, is_point):
+def _write_group_dashboard(entries, path, title, mode):
     fig, axes = plt.subplots(2, 4, figsize=(18, 9))
     fig.suptitle(title, fontsize=14, fontweight="bold")
 
-    bar_panel(axes[0, 0], entries, "ape", "(a) APE (aligned)", "APE (m)")
-    bar_panel(axes[0, 1], entries, "free_ape", "(b) free-frame APE", "APE (m)")
+    grouped_bar_panel(
+        axes[0, 0],
+        entries,
+        ["ape", "ape_sim"],
+        ["fixed gauge", "scale free"],
+        "(a) APE: fixed gauge vs scale free",
+        "APE (m)",
+        colors=["#555555", "#2E86AB"],
+    )
+    bar_panel(axes[0, 1], entries, "ape_sim",
+              "(b) scale-free APE (shape)", "APE (m)")
     bar_panel(axes[0, 2], entries, "rot", "(c) rotation error", "deg")
     times = [
         e["time_ms"]
@@ -457,7 +515,7 @@ def _write_group_dashboard(entries, path, title, is_point):
     time_log = bool(times) and max(times) / min(times) > 20.0
     bar_panel(axes[0, 3], entries, "time_ms", "(d) runtime", "ms", log=time_log)
 
-    if is_point:
+    if mode == "point":
         bar_panel(axes[1, 0], entries, "point_rmse_aligned",
                   "(e) point RMSE (aligned)", "m")
         bar_panel(axes[1, 1], entries, "compute_error_calls",
@@ -473,7 +531,7 @@ def _write_group_dashboard(entries, path, title, is_point):
         )
         bar_panel(axes[1, 3], entries, "ce_per_iter",
                   "(h) computeError calls / iteration", "calls / iter")
-    else:
+    elif mode == "line":
         bar_panel(axes[1, 0], entries, "line_dir",
                   "(e) line direction error", "rad")
         bar_panel(axes[1, 1], entries, "line_dist",
@@ -489,6 +547,22 @@ def _write_group_dashboard(entries, path, title, is_point):
             "dimension",
             colors=["#555555", "#2E86AB"],
         )
+    else:  # fusion: both point and line metrics
+        bar_panel(axes[1, 0], entries, "point_rmse_aligned",
+                  "(e) point RMSE (aligned)", "m")
+        bar_panel(axes[1, 1], entries, "line_dir",
+                  "(f) line direction error", "rad")
+        bar_panel(axes[1, 2], entries, "line_dist",
+                  "(g) line distance error", "m")
+        grouped_bar_panel(
+            axes[1, 3],
+            entries,
+            ["graph_dimension", "linear_system_dim"],
+            ["graph dimension", "solved linear system"],
+            "(h) graph vs solved dimension",
+            "dimension",
+            colors=["#555555", "#6C4AB6"],
+        )
 
     fig.tight_layout()
     fig.savefig(path, dpi=200, bbox_inches="tight")
@@ -497,11 +571,11 @@ def _write_group_dashboard(entries, path, title, is_point):
 
 def _write_efficiency_scatter(entries, path, title):
     pairs = [
-        (e["time_ms"], e["free_ape"], e)
+        (e["time_ms"], e["free_ape_sim"], e)
         for e in entries
         if is_finite_number(e["time_ms"])
         and e["time_ms"] > 0
-        and is_finite_number(e["free_ape"])
+        and is_finite_number(e["free_ape_sim"])
     ]
     if not pairs:
         return
@@ -516,7 +590,7 @@ def _write_efficiency_scatter(entries, path, title):
     if times and max(times) / min(times) > 20.0:
         ax.set_xscale("log")
     ax.set_xlabel("runtime (ms)")
-    ax.set_ylabel("free-frame APE (m)")
+    ax.set_ylabel("free-frame scale-free APE (m)")
     ax.set_title(title, fontweight="bold")
     ax.grid(True, alpha=0.3)
     ax.margins(x=0.25, y=0.18)
@@ -539,12 +613,15 @@ def write_group_plots(entries, out_dir):
         for e in entries
         if e["category"] in ("initial", "line_ba", "pose_line")
     ]
+    fusion_entries = [
+        e for e in entries if e["category"] in ("initial", "fusion")
+    ]
     if point_entries:
         _write_group_dashboard(
             point_entries,
             out_dir / "comparison_point.png",
             "Point methods comparison",
-            is_point=True,
+            mode="point",
         )
         _write_efficiency_scatter(
             point_entries,
@@ -556,12 +633,24 @@ def write_group_plots(entries, out_dir):
             line_entries,
             out_dir / "comparison_line.png",
             "Line methods comparison",
-            is_point=False,
+            mode="line",
         )
         _write_efficiency_scatter(
             line_entries,
             out_dir / "comparison_line_efficiency.png",
             "Line efficiency vs accuracy",
+        )
+    if fusion_entries:
+        _write_group_dashboard(
+            fusion_entries,
+            out_dir / "comparison_fusion.png",
+            "Point-line fusion comparison",
+            mode="fusion",
+        )
+        _write_efficiency_scatter(
+            fusion_entries,
+            out_dir / "comparison_fusion_efficiency.png",
+            "Fusion efficiency vs accuracy",
         )
 
 

@@ -4,7 +4,7 @@
 
 1. 复现点的 BA 优化和线的 BA 优化
 2. 复现点的原始纯位姿优化方法（三帧约束 `EdgeMultiFrameSE3ProjectPoint`，与旧工程一致）
-3. 点的不加权优化：**不实现**
+3. 点的不加权优化：全帧无加权全局 LS + 像素等价角残差
 4. 点的加权纯位姿优化（PWMP）
 5. 线的不加权纯位姿优化（PWMP）
 6. 线的加权纯位姿优化（PWMP）
@@ -607,7 +607,7 @@ w_ik = sin²θ_ik / (λ_i² + λ_k² + ε)
 3. **统一规范**：所有方法固定帧 `0` + 首尾长基线尺度约束；
    评估统一做 SE(3) 对齐，主表 `scale=False`，副表 `scale=True`
 4. **特征子集**：帧数扫描时固定使用「最小 M 下仍可用」的特征，或每档报告有效特征数
-5. **鲁棒核**：所有方法统一 Huber δ=3 px（第一版也可全部关闭对比一次）
+5. **鲁棒核**：纯位姿点/线统一 Huber δ=3 px；点 BA 沿用旧工程的 δ≈2.45 px，线 BA δ=3 px（第一版也可全部关闭对比一次）
 6. **观测**：所有方法使用同一份带噪观测，不额外使用真值
 
 ---
@@ -644,7 +644,8 @@ w_ik = sin²θ_ik / (λ_i² + λ_k² + ε)
 - `results/<method>/lines_est.txt`（BA / line methods）
 - `results/<method>/solver_log.csv`（迭代、cost、梯度、步长）
 - `results/<method>/residuals.csv`
-- `results/summary.csv`（各方法/各实验的指标）
+- `results/ba/summary.txt`、`results/pose_only/<method>/summary.txt`
+- `results/comparison/comparison.csv` / `comparison.md`（各方法指标汇总）
 - 图表：APE vs 噪声、APE vs 帧数、重建误差 vs 噪声、运行时间对比
 
 ---

@@ -2,8 +2,8 @@
 
 PWMP 多视图闭式三角化 + 纯位姿优化的仿真实验工程。
 
-**当前阶段：数据生成（点 + 线）+ Step 1 的 BA 基线（点 BA / 线 BA）**。
-纯位姿方法（原始三帧约束、点不加权/加权 PWMP、线不加权/加权 PWMP）后续加入。
+**当前阶段：数据生成（点 + 线）+ Step 1–7**：点/线 BA、原始三帧约束、
+点/线不加权与加权 PWMP 纯位姿，以及点线融合 BA / 融合纯位姿。
 
 ## 依赖
 
@@ -35,15 +35,16 @@ PWMP 多视图闭式三角化 + 纯位姿优化的仿真实验工程。
 | 初始位姿光心平移噪声 | 0.05 m |
 | 统计"可用特征"的最少观测 | 2 帧（只用于统计，不丢弃特征） |
 | 线段最短投影像素长度 | 20 px |
-| 轨迹长度 | 8.0 m |
+| 轨迹长度 | 8.0 m（x 方向跨度） |
+| 轨迹横向摆幅 | 1.0 m（z 方向正弦，S 形曲线） |
 | 轨迹模式 | `forward`（相机朝世界 +z，不转向） |
 
-- 相机中心：`x ∈ [-4, 4]`，`y = 0.1·sin(πt)`，`z = 0`；`forward` 模式下姿态固定，`lookat` 模式看向 `(0, 0, 5.5)`
+- 相机中心：`x ∈ [-4, 4]`，`y = 0.1·sin(πt)`，`z = 1.0·sin(2πt)`；x–z 平面内是一条 S 形曲线，不是直线；`forward` 模式下姿态固定，`lookat` 模式看向 `(0, 0, 5.5)`
 - 点与线段端点：均匀分布在 `[-2,2] × [-1,1] × [3,8]`
 - 初始位姿 = 真值位姿加旋转/平移噪声；求解器后续以同一组带噪初值启动
 
 **可见性变化**：默认 50 帧 × 8 m 轨迹下，点每帧只在进入水平视场时被观测，
-实际每点观测数为 `[23, 50]`，线段为 `[14, 48]`（越靠近相机/越靠轨迹边缘越少）。
+实际每点观测数为 `[23, 50]`，线段为 `[16, 48]`（越靠近相机/越靠轨迹边缘越少）。
 这正是"可见性变化"实验需要的数据。
 
 **场景与帧数解耦**：点和线的 3D 坐标只由 `seed` 和 `box` 决定，与 `num_frames` 无关。
@@ -52,6 +53,7 @@ PWMP 多视图闭式三角化 + 纯位姿优化的仿真实验工程。
 > 说明：原方案写的是相机从 `(0,0,0)` 沿 x 移动 2 m。这里为产生可见性变化，默认改为
 > `x ∈ [-4, 4]` 且相机朝 +z；需要回归原来的短轨迹/看向中心时用
 > `--traj-length 2 --traj-center-x 1 --traj-mode lookat`。
+> 需要直线轨迹时用 `--traj-z-sway 0`。
 
 ## 构建
 
@@ -82,11 +84,11 @@ done
 
 | 帧数 | 点观测 | 可用点(≥2) | 线观测 | 可用线(≥2) |
 |---|---|---|---|---|
-| 4 | 518 | 181 | 92 | 34 |
-| 8 | 1153 | 200 | 225 | 50 |
-| 16 | 2411 | 200 | 480 | 50 |
-| 25 | 3821 | 200 | 757 | 50 |
-| 50 | 7722 | 200 | 1539 | 50 |
+| 4 | 516 | 178 | 96 | 36 |
+| 8 | 1151 | 200 | 223 | 50 |
+| 16 | 2400 | 200 | 468 | 50 |
+| 25 | 3799 | 200 | 752 | 50 |
+| 50 | 7676 | 200 | 1526 | 50 |
 
 注意：小帧数（如 M=4）时部分边缘特征只有 1 次观测。做帧数扩展性对比时，建议在求解器里
 固定使用"最小帧数下仍可用"的特征子集，或明确报告每档 M 的有效特征数，避免特征集变化混淆结论。
@@ -94,12 +96,13 @@ done
 ## Step 1：BA 基线
 
 ```bash
-./build/run_ba --data data/dataset --out results/ba --max-iter 100
+./build/run_ba --joint --data data/dataset --out results/ba --max-iter 100
 ```
 
 - 点/线 BA：g2o，**最小规范**（固定帧 0 + 首尾基线长度约束），Huber
 - 线 BA 使用自定义 4D 线顶点 + 图像空间线残差
-- 输出：`results/ba/{point_ba_poses, point_ba_points, line_ba_poses, line_ba_lines, summary}.txt`
+- `--joint` 额外运行点线联合 BA（共用同一个 g2o 图）
+- 输出：`results/ba/{point_ba_poses, point_ba_points, line_ba_poses, line_ba_lines, point_line_ba_*, summary}.txt`
 - 实现细节、与 `pose_only_sim` 的对照和自检结果见 [BA_STEP1_REPORT.md](BA_STEP1_REPORT.md)
 
 ## Step 2：三帧约束纯位姿
@@ -164,9 +167,31 @@ done
 
 - 内层：两两平面求交 + 条件数/深度加权融合（方案中的方法）
 - 外层：图像空间线残差 + 交替 LM + 最小规范
-- 实测：APE 0.0472 m、线方向 0.0852 rad、线垂距 0.3178 m，**明显差于不加权线方法**
+- 实测（S 形轨迹数据）：APE 0.0576 m、线方向 0.1152 rad、线垂距 0.2893 m，**明显差于不加权线方法**（0.0467 m / 0.0431 rad / 0.1237 m）
 - 原因：标量权重无法刻画 4-DOF 线的不确定性；完整 4×4 协方差融合仍待推导
 - 详见 [LINE_WEIGHTED_STEP6_REPORT.md](LINE_WEIGHTED_STEP6_REPORT.md)
+
+## Step 7：点线融合
+
+```bash
+# 点线联合 BA（与点/线 BA 在同一次运行中输出）
+./build/run_ba --joint --data data/dataset --out results/ba --max-iter 100
+
+# 点线不加权纯位姿
+./build/run_pose_only --method pointline_unweighted --data data/dataset \
+    --out results/pose_only/pointline_unweighted --max-iter 20
+
+# 点线加权纯位姿（点 PWMP + 线 pairwise 加权）
+./build/run_pose_only --method pointline_weighted --data data/dataset \
+    --out results/pose_only/pointline_weighted --max-iter 20
+```
+
+- 点、线残差直接求和，单位信息矩阵；纯位姿点/线 Huber δ = 3 px，BA 点边
+  2.45 px、线边 3 px；第一版不加特征类型权重
+- 纯位姿方法线性系统仍为 6(M−1)=294 维，特征每轮重新消元
+- 实测：融合 BA 与点 BA 基本持平；融合不加权与点不加权基本持平；
+  融合加权受线 pairwise 退化拖累
+- 详见 [FUSION_STEP7_REPORT.md](FUSION_STEP7_REPORT.md)
 
 ## 结果对比框架
 
@@ -179,10 +204,10 @@ python3 scripts/compare_results.py --results results --out results/comparison
 ```
 
 `compare_results.py` 自动扫描 `results/**/summary.txt`。对比表和图的排序按 Feature 分组：
-**Initial → 所有点方法 → 所有线方法**。支持两种格式：
+**Initial → 所有点方法 → 所有线方法 → 所有融合方法**。支持两种格式：
 
 - flat key-value（一个文件一个方法）
-- `[section]` + key-value（一个文件多个方法，例如 BA 的 point/line 两段）
+- `[section]` + key-value（一个文件多个方法，例如 BA 的 point/line/joint 三段）
 
 输出：
 
@@ -192,14 +217,16 @@ python3 scripts/compare_results.py --results results --out results/comparison
 | `comparison_diagnostics.csv` | 诊断表：变量数/图维度/线性系统维度/雅可比调用 |
 | `comparison_point.png` | 点方法单独一张：APE / free APE / 旋转 / 时间 / 点 RMSE / CE / 图维度 |
 | `comparison_line.png` | 线方法单独一张：APE / free APE / 旋转 / 时间 / 线方向 / 线垂距 / CE / 图维度 |
+| `comparison_fusion.png` | 融合方法单独一张：APE / free APE / 旋转 / 时间 / 点 RMSE / 线方向 / 线垂距 / 图维度 |
 | `comparison_point_efficiency.png` | 点方法效率-精度散点（运行时间 vs free APE） |
 | `comparison_line_efficiency.png` | 线方法效率-精度散点（运行时间 vs free APE） |
+| `comparison_fusion_efficiency.png` | 融合方法效率-精度散点（运行时间 vs free APE） |
 
 新方法只需要写 `summary.txt`，建议包含：
 
 ```text
 method <显示名>
-category <point_ba|line_ba|pose_point|pose_line>
+category <point_ba|line_ba|pose_point|pose_line|fusion>
 ok 1
 edges ...
 iterations ...

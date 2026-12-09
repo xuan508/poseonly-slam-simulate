@@ -10,6 +10,9 @@
 #include <vector>
 
 #include "pwmp/compute_counter.h"
+#include "pwmp/feature_window.h"
+#include "pwmp/inner_solvers.h"
+#include "pwmp/solver_common.h"
 #include "pwmp/triangulation.h"
 
 namespace pwmp {
@@ -21,7 +24,7 @@ using Vector6d = Eigen::Matrix<double, 6, 1>;
 struct LineTrack {
   int lid = -1;
   std::vector<int> frames;
-  std::vector<Eigen::Vector3d> coeffs;  // observed image lines (a, b, c)
+  std::vector<Eigen::Vector3d> coeffs;  // 观测到的图像直线 (a, b, c)
   std::vector<Eigen::Vector2d> uv0;
   std::vector<Eigen::Vector2d> uv1;
   Eigen::Vector3d d = Eigen::Vector3d::UnitZ();
@@ -31,33 +34,6 @@ struct LineTrack {
 
 Eigen::Vector3d cameraCenter(const Pose& pose) {
   return -pose.R_cw.transpose() * pose.t_cw;
-}
-
-Eigen::Vector2d lineResidual(const Pose& pose, const Eigen::Vector2d& uv0,
-                             const Eigen::Vector2d& uv1,
-                             const Eigen::Vector3d& d,
-                             const Eigen::Vector3d& q,
-                             const CameraIntrinsics& K) {
-  countComputeError();
-  const Eigen::Vector3d m = q.cross(d);
-  const Eigen::Matrix3d R = pose.R_cw;
-  const Eigen::Vector3d t = pose.t_cw;
-  const Eigen::Vector3d d_c = R * d;
-  const Eigen::Vector3d m_c = R * m + t.cross(d_c);
-
-  Eigen::Vector3d l_pred;
-  l_pred.x() = m_c.x() / K.fx;
-  l_pred.y() = m_c.y() / K.fy;
-  l_pred.z() = m_c.z() - K.cx * l_pred.x() - K.cy * l_pred.y();
-  const double norm = std::hypot(l_pred.x(), l_pred.y());
-  if (!l_pred.allFinite() || norm < 1e-12) return Eigen::Vector2d::Zero();
-  l_pred /= norm;
-
-  const Eigen::Vector3d h0(uv0.x(), uv0.y(), 1.0);
-  const Eigen::Vector3d h1(uv1.x(), uv1.y(), 1.0);
-  const Eigen::Vector3d l_obs = h0.cross(h1);
-  if (l_pred.dot(l_obs) < 0.0) l_pred = -l_pred;
-  return Eigen::Vector2d(l_pred.dot(h0), l_pred.dot(h1));
 }
 
 Pose perturbPose(const Pose& pose, const Vector6d& delta) {
@@ -72,91 +48,13 @@ Pose perturbPose(const Pose& pose, const Vector6d& delta) {
   return out;
 }
 
-// Pairwise two-plane intersection + conditioning/depth weighted fusion.
-// Direction: principal eigenvector of sum w_ij d_ij d_ij^T.
-// Position: weighted average of closest points projected perpendicular to d*.
 bool solveLinePairwiseWeighted(const std::vector<Pose>& poses,
                                const LineTrack& track,
                                const CameraIntrinsics& K,
                                Eigen::Vector3d* d_out,
                                Eigen::Vector3d* q_out) {
-  const size_t n = track.frames.size();
-  if (n < 2) return false;
-
-  Eigen::Matrix3d Kmat;
-  Kmat << K.fx, 0.0, K.cx,
-          0.0, K.fy, K.cy,
-          0.0, 0.0, 1.0;
-
-  std::vector<Eigen::Vector3d> normals(n), centers(n);
-  for (size_t k = 0; k < n; ++k) {
-    const Eigen::Vector3d n_c = Kmat.transpose() * track.coeffs[k];
-    normals[k] = (poses[track.frames[k]].R_cw.transpose() * n_c).normalized();
-    centers[k] = cameraCenter(poses[track.frames[k]]);
-  }
-
-  Eigen::Matrix3d M_direction = Eigen::Matrix3d::Zero();
-  std::vector<Eigen::Vector3d> pair_points;
-  std::vector<double> pair_weights;
-  double weight_sum = 0.0;
-  int valid_pairs = 0;
-
-  for (size_t i = 0; i + 1 < n; ++i) {
-    for (size_t j = i + 1; j < n; ++j) {
-      Eigen::Vector3d d_ij = normals[i].cross(normals[j]);
-      const double sin_theta = d_ij.norm();
-      if (!std::isfinite(sin_theta) || sin_theta < 1e-9) continue;
-      d_ij /= sin_theta;
-
-      Eigen::Matrix<double, 2, 3> N;
-      N.row(0) = normals[i].transpose();
-      N.row(1) = normals[j].transpose();
-      const Eigen::Matrix2d NNt = N * N.transpose();
-      if (std::abs(NNt.determinant()) < 1e-12) continue;
-
-      const Eigen::Vector2d b(normals[i].dot(centers[i]),
-                              normals[j].dot(centers[j]));
-      const Eigen::Vector2d alpha = NNt.ldlt().solve(b);
-      if (!alpha.allFinite()) continue;
-      const Eigen::Vector3d q_ij = N.transpose() * alpha;
-      if (!q_ij.allFinite()) continue;
-
-      const double lambda_i = (q_ij - centers[i]).norm();
-      const double lambda_j = (q_ij - centers[j]).norm();
-      // Plan's first-version conditioning/depth weight (single scalar).
-      const double w = (sin_theta * sin_theta) /
-                       (lambda_i * lambda_i + lambda_j * lambda_j + 1e-9);
-      if (!std::isfinite(w) || w <= 0.0) continue;
-
-      M_direction += w * d_ij * d_ij.transpose();
-      pair_points.push_back(q_ij);
-      pair_weights.push_back(w);
-      weight_sum += w;
-      ++valid_pairs;
-    }
-  }
-
-  if (valid_pairs == 0 || weight_sum <= 0.0) return false;
-
-  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(M_direction);
-  if (eig.info() != Eigen::Success) return false;
-  // Eigenvalues are ascending; the principal direction is the last one.
-  Eigen::Vector3d d = eig.eigenvectors().col(2).normalized();
-  if (!d.allFinite()) return false;
-
-  Eigen::Vector3d q = Eigen::Vector3d::Zero();
-  for (size_t k = 0; k < pair_points.size(); ++k) {
-    const Eigen::Vector3d q_perp =
-        pair_points[k] - pair_points[k].dot(d) * d;
-    q += pair_weights[k] * q_perp;
-  }
-  q /= weight_sum;
-  q -= q.dot(d) * d;
-  if (!q.allFinite()) return false;
-
-  *d_out = d;
-  *q_out = q;
-  return true;
+  return triangulateLinePairwiseWeighted(poses, track.frames, track.coeffs, K,
+                                         d_out, q_out);
 }
 
 bool solveLines(const std::vector<Pose>& poses,
@@ -190,7 +88,7 @@ double computeCost(const std::vector<LineTrack>& tracks,
     if (!track.usable) continue;
     for (size_t k = 0; k < track.frames.size(); ++k) {
       const Eigen::Vector2d r =
-          lineResidual(poses[track.frames[k]], track.uv0[k], track.uv1[k],
+          linePixelResidual(poses[track.frames[k]], track.uv0[k], track.uv1[k],
                        track.d, track.q, K);
       const double s = r.norm();
       if (robust && s > huber_delta) {
@@ -243,14 +141,48 @@ PoseOnlyResult runLinePoseOnly(const Dataset& data,
       track.uv0.push_back(obs.uv0);
       track.uv1.push_back(obs.uv1);
     }
-    if (track.frames.size() >= 2) tracks.push_back(track);
+    if (track.frames.size() >= 2) {
+      if (options.window > 0 &&
+          static_cast<int>(track.frames.size()) > options.window) {
+        const int k = static_cast<int>(track.frames.size());
+        std::vector<Eigen::Vector3d> normals(k);
+        for (int i = 0; i < k; ++i) {
+          normals[i] = linePlaneNormal(data.poses_init[track.frames[i]],
+                                       track.coeffs[i], data.K);
+        }
+        const std::vector<int> sel = selectDiverseWindow(
+            k, options.window, [&normals](int a, int b) {
+              return normals[a].cross(normals[b]).norm();
+            });
+        std::vector<int> nf;
+        std::vector<Eigen::Vector3d> nc;
+        std::vector<Eigen::Vector2d> n0, n1;
+        nf.reserve(sel.size());
+        nc.reserve(sel.size());
+        n0.reserve(sel.size());
+        n1.reserve(sel.size());
+        for (int idx : sel) {
+          nf.push_back(track.frames[idx]);
+          nc.push_back(track.coeffs[idx]);
+          n0.push_back(track.uv0[idx]);
+          n1.push_back(track.uv1[idx]);
+        }
+        track.frames.swap(nf);
+        track.coeffs.swap(nc);
+        track.uv0.swap(n0);
+        track.uv1.swap(n1);
+      }
+      tracks.push_back(track);
+    }
   }
   if (tracks.empty()) return result;
 
   std::vector<Pose> poses = data.poses_init;
   const double L0 =
-      (cameraCenter(poses[gauge_last]) - cameraCenter(poses[gauge_first]))
-          .norm();
+      options.gauge_baseline > 0.0
+          ? options.gauge_baseline
+          : (cameraCenter(poses[gauge_last]) - cameraCenter(poses[gauge_first]))
+                .norm();
   if (!std::isfinite(L0) || L0 < 1e-9) return result;
 
   resetComputeErrorCounter();
@@ -260,6 +192,8 @@ PoseOnlyResult runLinePoseOnly(const Dataset& data,
   double initial_chi2 = 0.0;
   bool have_initial = false;
   int iterations = 0;
+  bool converged = false;
+  double last_relative = 0.0;
 
   for (int it = 0; it < options.max_iterations; ++it) {
     ++iterations;
@@ -286,7 +220,7 @@ PoseOnlyResult runLinePoseOnly(const Dataset& data,
         const int frame = track.frames[k];
         const Pose& pose = poses[frame];
         const Eigen::Vector2d r =
-            lineResidual(pose, track.uv0[k], track.uv1[k], track.d, track.q,
+            linePixelResidual(pose, track.uv0[k], track.uv1[k], track.d, track.q,
                          data.K);
         const double s = r.norm();
         const double weight =
@@ -301,10 +235,10 @@ PoseOnlyResult runLinePoseOnly(const Dataset& data,
           Vector6d dm = Vector6d::Zero();
           dp[d] = eps;
           dm[d] = -eps;
-          const Eigen::Vector2d rp = lineResidual(
+          const Eigen::Vector2d rp = linePixelResidual(
               perturbPose(pose, dp), track.uv0[k], track.uv1[k], track.d,
               track.q, data.K);
-          const Eigen::Vector2d rm = lineResidual(
+          const Eigen::Vector2d rm = linePixelResidual(
               perturbPose(pose, dm), track.uv0[k], track.uv1[k], track.d,
               track.q, data.K);
           J.col(d) = (rp - rm) / (2.0 * eps);
@@ -314,7 +248,7 @@ PoseOnlyResult runLinePoseOnly(const Dataset& data,
       }
     }
 
-    // Scale gauge: |c_last - c_first| = L0.
+    // 尺度规范：|c_last - c_first| = L0。
     {
       const Eigen::Vector3d c_first = cameraCenter(poses[gauge_first]);
       const Eigen::Vector3d c_last = cameraCenter(poses[gauge_last]);
@@ -374,8 +308,13 @@ PoseOnlyResult runLinePoseOnly(const Dataset& data,
       const double relative =
           std::abs(cost_current - cost_trial) / std::max(1.0, cost_current);
       poses = std::move(trial);
+      projectScaleGauge(&poses, gauge_first, gauge_last, L0);
       lambda = std::max(lambda / 10.0, 1e-8);
-      if (relative < options.cost_tol || max_step < options.step_tol) break;
+      last_relative = relative;
+      if (relative < options.cost_tol || max_step < options.step_tol) {
+        converged = true;
+        break;
+      }
     } else {
       for (size_t k = 0; k < tracks.size(); ++k) {
         tracks[k].d = old_d[k];
@@ -387,6 +326,25 @@ PoseOnlyResult runLinePoseOnly(const Dataset& data,
   }
 
   solveLines(poses, &tracks, data.K, options.inner_method);
+
+  // 在最终估计处统计 Huber 截断情况（不计入 compute_error_calls）。
+  const long long calls_before_probe = computeErrorCount();
+  {
+    int clipped = 0;
+    int total = 0;
+    for (const LineTrack& track : tracks) {
+      if (!track.usable) continue;
+      for (size_t k = 0; k < track.frames.size(); ++k) {
+        ++total;
+        const double s = linePixelResidual(poses[track.frames[k]], track.uv0[k],
+                                      track.uv1[k], track.d, track.q, data.K)
+                             .norm();
+        if (options.use_huber && s > options.huber_delta_px) ++clipped;
+      }
+    }
+    result.huber_clipped_fraction =
+        total > 0 ? static_cast<double>(clipped) / total : 0.0;
+  }
 
   result.poses = poses;
   for (const LineTrack& track : tracks) {
@@ -409,6 +367,8 @@ PoseOnlyResult runLinePoseOnly(const Dataset& data,
           .count() /
       1000.0;
   result.iterations = iterations;
+  result.converged = converged;
+  result.last_relative_change = last_relative;
   size_t used_edges = 0;
   for (const LineTrack& track : tracks) {
     if (track.usable) used_edges += track.frames.size();
@@ -419,7 +379,7 @@ PoseOnlyResult runLinePoseOnly(const Dataset& data,
   result.linear_system_dim = (num_frames - 1) * 6;
   result.num_fixed = 1;
   result.num_marginalized = 0;
-  result.compute_error_calls = computeErrorCount();
+  result.compute_error_calls = calls_before_probe;
   result.ok =
       !result.line_dirs.empty() && std::isfinite(result.final_chi2);
   return result;

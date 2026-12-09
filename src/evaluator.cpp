@@ -20,10 +20,11 @@ double rotationErrorDeg(const Eigen::Matrix3d& R_est,
   return std::acos(c) * 180.0 / std::acos(-1.0);
 }
 
-// Umeyama alignment without scale: dst ~= R * src + t.
+// Umeyama 对齐：dst ~= s * R * src + t。除非 estimate_scale，否则 s = 1。
 bool alignUmeyama(const std::vector<Eigen::Vector3d>& src,
                   const std::vector<Eigen::Vector3d>& dst,
-                  Eigen::Matrix3d* R, Eigen::Vector3d* t) {
+                  Eigen::Matrix3d* R, Eigen::Vector3d* t,
+                  bool estimate_scale = false, double* scale = nullptr) {
   if (src.size() != dst.size() || src.size() < 3) return false;
 
   const Eigen::Vector3d mean_src =
@@ -45,7 +46,20 @@ bool alignUmeyama(const std::vector<Eigen::Vector3d>& src,
   Eigen::Matrix3d S = Eigen::Matrix3d::Identity();
   if ((U * V.transpose()).determinant() < 0.0) S(2, 2) = -1.0;
   *R = U * S * V.transpose();
-  *t = mean_dst - *R * mean_src;
+
+  double s = 1.0;
+  if (estimate_scale) {
+    double denom = 0.0;
+    for (size_t i = 0; i < src.size(); ++i) {
+      denom += (src[i] - mean_src).squaredNorm();
+    }
+    if (denom > 1e-12) {
+      s = (svd.singularValues().array() * S.diagonal().array()).sum() / denom;
+      if (!std::isfinite(s) || s <= 0.0) s = 1.0;
+    }
+  }
+  if (scale != nullptr) *scale = s;
+  *t = mean_dst - s * (*R) * mean_src;
   return true;
 }
 
@@ -93,6 +107,36 @@ PoseMetrics evaluatePoses(const std::vector<Pose>& est,
     metrics.ape_aligned_rmse = rmse(aligned);
   } else {
     metrics.ape_aligned_rmse = metrics.ape_unaligned_rmse;
+  }
+
+  // 相似变换对齐：去除全局尺度，使剩余误差反映轨迹形状。沿轨/横向拆分
+  // 使用 GT 的首尾方向。
+  Eigen::Matrix3d R_sim = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d t_sim = Eigen::Vector3d::Zero();
+  double s_sim = 1.0;
+  if (alignUmeyama(centers_est, centers_gt, &R_sim, &t_sim, true, &s_sim)) {
+    const Eigen::Vector3d axis =
+        (centers_gt.back() - centers_gt.front()).normalized();
+    std::vector<double> sim_errors;
+    std::vector<double> along;
+    std::vector<double> cross;
+    sim_errors.reserve(est.size());
+    along.reserve(est.size());
+    cross.reserve(est.size());
+    for (size_t i = 0; i < est.size(); ++i) {
+      const Eigen::Vector3d delta =
+          s_sim * (R_sim * centers_est[i]) + t_sim - centers_gt[i];
+      sim_errors.push_back(delta.norm());
+      const double a = delta.dot(axis);
+      along.push_back(a);
+      cross.push_back((delta - a * axis).norm());
+    }
+    metrics.ape_sim_aligned_rmse = rmse(sim_errors);
+    metrics.along_track_rmse = rmse(along);
+    metrics.cross_track_rmse = rmse(cross);
+  } else {
+    metrics.ape_sim_aligned_rmse = metrics.ape_aligned_rmse;
+    metrics.along_track_rmse = metrics.ape_aligned_rmse;
   }
 
   metrics.rot_mean_deg =
